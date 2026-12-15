@@ -3,7 +3,7 @@
 An online store's order system, split into 4 small services that talk to each
 other through Kafka messages instead of calling each other directly.
 
-**Built with:** Java 21, Spring Boot, Kafka, PostgreSQL, Redis, Docker
+**Built with:** Java 21, Spring Boot, Kafka, PostgreSQL, Docker (Redis is set up for the caching step, not used yet)
 
 ## What it does
 
@@ -84,12 +84,13 @@ pile) so it stops blocking everything behind it and you can look at it later.
 
 ## Running it
 
-Start the databases and Kafka:
+You need Docker and Java 21 or newer. Maven is included (`./mvnw`), so you don't have to install it.
+
+**1. Start Kafka and Postgres**
 
 ```bash
 docker compose up -d      # start
 docker compose ps         # check they're all healthy
-docker compose down       # stop
 ```
 
 | What | Where | Login |
@@ -99,36 +100,85 @@ docker compose down       # stop
 | Redis | localhost:6379 | — |
 | Kafka UI (see messages in a browser) | http://localhost:8085 | — |
 
-Start a service:
-
-```bash
-cd order-service
-./mvnw spring-boot:run
-```
-
-Note: use `./mvnw`, not `mvn`. It's included in the project, so you don't have
-to install Maven.
-
 Each service gets its own section of the Postgres database (`orders`,
 `inventory`, `payments`, `notifications`) so they don't touch each other's
 tables.
+
+**2. Start the four services**
+
+```bash
+scripts/start-services.sh     # builds and starts all four, logs go to logs/
+scripts/stop-services.sh      # stops them
+```
+
+**3. Place an order**
+
+```bash
+curl -X POST localhost:8081/orders -H 'content-type: application/json' \
+  -d '{"sku":"HEADPHONES","quantity":2,"customerEmail":"you@example.com"}'
+```
+
+The reply comes back right away with status `PENDING`. A moment later:
+
+```bash
+curl localhost:8081/orders/<id>        # CONFIRMED, FAILED or REJECTED
+curl localhost:8082/products           # stock left
+curl localhost:8082/reservations       # items set aside or released
+curl localhost:8083/payments           # charges and declines
+curl localhost:8084/notifications      # what the customer was told
+```
+
+The store starts with 5 laptops ($900), 10 headphones ($120) and 3 keyboards ($60).
+There's no real card processor: any order over **$1,000** is declined on purpose,
+so you can see the saga undo the stock reservation (try 2 laptops).
+
+## Testing it
+
+`scripts/e2e.sh` runs every scenario against the real services, Kafka and Postgres:
+
+```bash
+scripts/e2e.sh
+```
+
+| Scenario | What it checks |
+|---|---|
+| Successful order | Order CONFIRMED, charged once, stock goes down, customer notified |
+| Payment fails | Order FAILED, payment DECLINED, reservation RELEASED, stock back where it was |
+| Out of stock | Order REJECTED, no payment attempted, stock unchanged |
+| Duplicate message | The same `inventory.reserved` message sent twice more; the customer is still charged once |
+| Malformed message | Tried 3 times, then moved to `order.created.DLT` |
+
+Last run: **16 passed, 0 failed.**
+
+To see why skipping duplicates matters, set `orderflow.idempotency.enabled=false` in
+`payment-service/src/main/resources/application.properties`, restart, and send a
+message twice: the customer gets charged twice.
+
+## Known limits
+
+- Saving to the database and sending to Kafka aren't one atomic step. If a service
+  crashes between the two, a message can be lost. The usual fix is a transactional
+  outbox, which isn't built yet.
+- Payments and emails are simulated: the card limit stands in for a card processor,
+  and notifications are saved and logged, not emailed.
+- The services run on your machine with Java. Dockerfiles for them are in the plan below.
 
 ## To do
 
 **Week 1 — get it running**
 - [x] Docker: Kafka, Postgres, Redis
-- [ ] order-service: save an order, read it back
-- [ ] Send `order.created` when an order comes in
-- [ ] inventory-service: read `order.created`, set items aside
+- [x] order-service: save an order, read it back
+- [x] Send `order.created` when an order comes in
+- [x] inventory-service: read `order.created`, set items aside
 
 **Week 2 — the saga**
-- [ ] payment-service: charge, sometimes fail on purpose
-- [ ] Put the items back when payment fails
-- [ ] Skip messages we've already handled
-- [ ] Retry failed messages, then send them to `.DLT`
+- [x] payment-service: charge, sometimes fail on purpose
+- [x] Put the items back when payment fails
+- [x] Skip messages we've already handled
+- [x] Retry failed messages, then send them to `.DLT`
 
 **Week 3 — make it fast**
-- [ ] notification-service
+- [x] notification-service
 - [ ] Time how slow inventory lookups are
 - [ ] Add Redis caching, time it again
 - [ ] Load test with JMeter, write down the before/after numbers
