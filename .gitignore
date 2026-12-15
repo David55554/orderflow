@@ -13,3 +13,6 @@ build/
 
 *.log
 .env
+
+# service logs from scripts/start-services.sh
+logs/
